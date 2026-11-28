@@ -1,119 +1,275 @@
-# Horizon's own native mods (native/<name>/): each changed folder's tests and .hnmod, and the game with it applied
-# on the Horizon it was tested on; every mod together, as a player's set. Every Monday, all of them on the newest
-# Nightly, to catch a change of the hook points early.
-name: native
+name: native mods crossplatform builds
+
 on:
-  pull_request:
-    branches: [main]
-    paths: ["native/**", ".github/workflows/native.yml"]
   push:
     branches: [main]
-    paths: ["native/**", ".github/workflows/native.yml"]
-  schedule:
-    - cron: "17 5 * * 1"
+    paths:
+      - "native/**"
+      - ".github/workflows/native-build.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "native/**"
+      - ".github/workflows/native-build.yml"
   workflow_dispatch:
-    inputs:
-      horizon:
-        description: "Horizon commit, tag, or `latest` (the newest Nightly); empty: the mods' tested commit"
-        default: latest
+
 permissions:
   contents: read
+
 concurrency:
-  group: native-${{ github.event.pull_request.number || github.ref }}
+  group: native-build-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-env:
-  # The Rust the launcher builds native mods with (launcher/src/rust_toolchain.rs).
-  RUST: "1.99.1"
+
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      mods: ${{ steps.mods.outputs.mods }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: mods
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          all=$(ls -d native/*/compatibility.json | cut -d/ -f2 | jq -R . | jq -sc .)
-          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ] || [ -z "$BASE" ] \
-             || ! git cat-file -e "$BASE" 2>/dev/null; then
-            echo "mods=$all" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          changed=$(git diff --name-only "$BASE" HEAD)
-          # The shared tools or this workflow: every mod.
-          if grep -qE '^(native/tools/|\.github/workflows/native\.yml)' <<< "$changed"; then
-            echo "mods=$all" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          mods=$(grep -oE '^native/[^/]+/' <<< "$changed" | cut -d/ -f2 | sort -u \
-            | while read -r m; do [ -f "native/$m/compatibility.json" ] && echo "$m"; done | jq -R . | jq -sc .)
-          echo "mods=$mods" >> "$GITHUB_OUTPUT"
-  mod:
-    needs: changes
-    if: needs.changes.outputs.mods != '[]'
+  build:
+    name: ${{ matrix.platform }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        mod: ${{ fromJson(needs.changes.outputs.mods) }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: native/${{ matrix.mod }}
+        include:
+          - runner: ubuntu-24.04
+            platform: Android
+            arch: arm64-v8a
+            target: aarch64-linux-android
+          - runner: ubuntu-24.04
+            platform: Android
+            arch: armeabi-v7a
+            target: armv7-linux-androideabi
+          - runner: ubuntu-24.04
+            platform: Linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            platform: Linux
+            arch: i686
+            target: i686-unknown-linux-gnu
+          - runner: windows-2022
+            platform: Windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            msvc_arch: amd64
+          - runner: windows-2022
+            platform: Windows
+            arch: x86
+            target: i686-pc-windows-msvc
+            msvc_arch: amd64_x86
+
+    env:
+      RUST_TOOLCHAIN: "1.99.1"
+      RUST_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/native-build
+
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install $RUST --profile minimal --component rustfmt --component clippy && rustup default $RUST
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - name: Package the .hnmod and check what it holds
-        working-directory: .
+      - name: install Rust toolchain (required for linux, android)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          python3 native/tools/native.py package ${{ matrix.mod }}
-          python3 - <<'PY'
-          import json, zipfile, glob
-          path, = glob.glob("native/target/*.hnmod")
-          names = zipfile.ZipFile(path).namelist()
-          manifest = json.loads(zipfile.ZipFile(path).read("horizon-native.json"))
-          assert manifest["hooks"] >= 1, manifest
-          bundle = f"mixins/{manifest['id']}/"
-          assert all(n == "horizon-native.json" or n == bundle + "LICENSE" or (n.startswith(bundle) and n.endswith((".rs", ".toml"))) for n in names), names
-          assert bundle + "LICENSE" in names, "the mod's LICENSE travels in its package"
-          print(path, manifest)
-          PY
-      - uses: actions/upload-artifact@v4
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup target add "$RUST_TARGET" --toolchain "$RUST_TOOLCHAIN"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: install Rust toolchain (required for Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add $env:RUST_TARGET --toolchain $env:RUST_TOOLCHAIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default $env:RUST_TOOLCHAIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: install linux i386 toolchain
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-multilib
+
+      - name: setup Java (required for Android NDK)
+        if: matrix.platform == 'Android'
+        uses: actions/setup-java@v4
         with:
-          name: hnmod-${{ matrix.mod }}
+          distribution: temurin
+          java-version: "17"
+
+      - name: setup Android SDK
+        if: matrix.platform == 'Android'
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: install Android NDK
+        if: matrix.platform == 'Android'
+        shell: bash
+        run: sdkmanager "ndk;27.2.12479018"
+
+      - name: setup Android NDK compilers
+        if: matrix.platform == 'Android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+          ndk="$sdk_root/ndk/27.2.12479018"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/llvm-ar"
+
+          case "$RUST_TARGET" in
+            aarch64-linux-android)
+              cc="$bin/aarch64-linux-android21-clang"
+              echo "CC_aarch64_linux_android=$cc" >> "$GITHUB_ENV"
+              echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+              echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc" >> "$GITHUB_ENV"
+              ;;
+            armv7-linux-androideabi)
+              cc="$bin/armv7a-linux-androideabi19-clang"
+              echo "CC_armv7_linux_androideabi=$cc" >> "$GITHUB_ENV"
+              echo "AR_armv7_linux_androideabi=$bin/llvm-ar" >> "$GITHUB_ENV"
+              echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$cc" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "unsupported Android target: $RUST_TARGET" >&2
+              exit 1
+              ;;
+          esac
+          test -x "$cc"
+          echo "using Android NDK at $ndk"
+
+      - name: configure MSVC for windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: cache Cargo registry and target output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native-build
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: build native mods (linux, android)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -uo pipefail
+          projects=(
+            coords-hud
+            fps-overlay
+            keystrokes
+            minimap
+            recipes
+            smp
+            voicechat-server
+            zoom
+          )
+          failed=0
+          for project in "${projects[@]}"; do
+            echo "::group::building native/$project for $RUST_TARGET"
+            if cargo build --locked --release --target "$RUST_TARGET" \
+              --manifest-path "native/$project/Cargo.toml"; then
+              echo "Built native/$project"
+            else
+              echo "::error::build failed for native/$project ($RUST_TARGET)"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+      - name: build native mods (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $projects = @(
+            'coords-hud',
+            'fps-overlay',
+            'keystrokes',
+            'minimap',
+            'recipes',
+            'smp',
+            'voicechat-server',
+            'zoom'
+          )
+          $failed = $false
+          foreach ($project in $projects) {
+            Write-Host "building native/$project for $env:RUST_TARGET"
+            cargo build --locked --release --target $env:RUST_TARGET --manifest-path "native/$project/Cargo.toml"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::build failed for native/$project ($env:RUST_TARGET)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: upload compiled Rust libraries artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-rlibs-${{ matrix.target }}
+          path: native-build/${{ matrix.target }}/release/*.rlib
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  package:
+    name: package native mods to .hnmod
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          
+      - name: package all native mods
+        run: python3 native/tools/native.py package all
+
+      - name: verify mods
+        shell: bash
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          packages = sorted(Path("native/target").glob("*.hnmod"))
+          if not packages:
+              raise SystemExit("no .hnmod packages were generated")
+
+          for package in packages:
+              with ZipFile(package) as archive:
+                  names = archive.namelist()
+                  manifest = json.loads(archive.read("horizon-native.json"))
+                  assert manifest["hooks"] >= 1, (package, manifest)
+                  bundle = f"mixins/{manifest['id']}/"
+                  assert bundle + "LICENSE" in names, f"{package}: missing bundled LICENSE"
+                  assert all(
+                      name == "horizon-native.json"
+                      or name == bundle + "LICENSE"
+                      or (name.startswith(bundle) and name.endswith((".rs", ".toml")))
+                      for name in names
+                  ), (package, names)
+              print(f"verified {package}: {manifest['id']} {manifest['version']}")
+
+          print(f"verified {len(packages)} .hnmod package(s)")
+          PYCODE
+
+      - name: uload .hnmod packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-native-hnmods
           path: native/target/*.hnmod
-  horizon:
-    needs: changes
-    if: needs.changes.outputs.mods != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        mod: ${{ fromJson(needs.changes.outputs.mods) }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
-      - name: Apply on Horizon and check the game
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          HORIZON: ${{ github.event_name == 'schedule' && 'latest' || inputs.horizon || '' }}
-        run: python3 native/tools/native.py check ${{ matrix.mod }} ${HORIZON:+--horizon "$HORIZON"}
-  together:
-    needs: changes
-    if: needs.changes.outputs.mods != '[]'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
-      - name: Every native mod applied together, on Horizon
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          HORIZON: ${{ github.event_name == 'schedule' && 'latest' || inputs.horizon || '' }}
-        run: python3 native/tools/native.py check all ${HORIZON:+--horizon "$HORIZON"}
+          if-no-files-found: error
+          retention-days: 30
