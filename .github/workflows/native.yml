@@ -254,11 +254,14 @@ jobs:
 
           print(f"verified {len(packages)} .hnmod package(s)")
           PYCODE
-
-      - name: uload .hnmod packages
+          
+      - name: upload compiled libraries and .hnmod packages
         uses: actions/upload-artifact@v4
         with:
-          name: horizon-native-hnmods
-          path: native/target/*.hnmod
+          name: native-build-${{ matrix.target }}
+          path: |
+            native-build/${{ matrix.target }}/release/deps/*.rlib
+            native/target/*.hnmod
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30
