@@ -52,7 +52,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-      - name: install Rust toolchain (required for linux, android)
+
+      - name: Install Rust toolchain (Linux / Android)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -61,7 +62,7 @@ jobs:
           rustup target add "$RUST_TARGET" --toolchain "$RUST_TOOLCHAIN"
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: install Rust toolchain (required for Windows)
+      - name: Install Rust toolchain (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -72,32 +73,32 @@ jobs:
           rustup default $env:RUST_TOOLCHAIN
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: install linux i386 toolchain
+      - name: Install Linux i386 toolchain
         if: matrix.target == 'i686-unknown-linux-gnu'
         shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install --yes gcc-multilib
 
-      - name: setup Java (required for Android NDK)
+      - name: Set up Java (Android NDK prerequisite)
         if: matrix.platform == 'Android'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: setup Android SDK
+      - name: Set up Android SDK
         if: matrix.platform == 'Android'
         uses: android-actions/setup-android@v4
         with:
           packages: ''
 
-      - name: install Android NDK
+      - name: Install Android NDK
         if: matrix.platform == 'Android'
         shell: bash
         run: sdkmanager "ndk;27.2.12479018"
 
-      - name: setup Android NDK compilers
+      - name: Configure Android NDK compilers
         if: matrix.platform == 'Android'
         shell: bash
         run: |
@@ -121,20 +122,20 @@ jobs:
               echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$cc" >> "$GITHUB_ENV"
               ;;
             *)
-              echo "unsupported Android target: $RUST_TARGET" >&2
+              echo "Unsupported Android target: $RUST_TARGET" >&2
               exit 1
               ;;
           esac
           test -x "$cc"
-          echo "using Android NDK at $ndk"
+          echo "Using Android NDK at $ndk"
 
-      - name: configure MSVC for windows
+      - name: Configure MSVC for Windows
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.msvc_arch }}
 
-      - name: cache Cargo registry and target output
+      - name: Cache Cargo registry and target output
         uses: actions/cache@v4
         with:
           path: |
@@ -145,7 +146,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-
 
-      - name: build native mods (linux, android)
+      - name: Build native mods (Linux / Android)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -162,19 +163,19 @@ jobs:
           )
           failed=0
           for project in "${projects[@]}"; do
-            echo "::group::building native/$project for $RUST_TARGET"
+            echo "::group::Building native/$project for $RUST_TARGET"
             if cargo build --locked --release --target "$RUST_TARGET" \
               --manifest-path "native/$project/Cargo.toml"; then
               echo "Built native/$project"
             else
-              echo "::error::build failed for native/$project ($RUST_TARGET)"
+              echo "::error::Build failed for native/$project ($RUST_TARGET)"
               failed=1
             fi
             echo "::endgroup::"
           done
           exit "$failed"
 
-      - name: build native mods (windows)
+      - name: Build native mods (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -190,52 +191,42 @@ jobs:
           )
           $failed = $false
           foreach ($project in $projects) {
-            Write-Host "building native/$project for $env:RUST_TARGET"
+            Write-Host "Building native/$project for $env:RUST_TARGET"
             cargo build --locked --release --target $env:RUST_TARGET --manifest-path "native/$project/Cargo.toml"
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "::error::build failed for native/$project ($env:RUST_TARGET)"
+              Write-Host "::error::Build failed for native/$project ($env:RUST_TARGET)"
               $failed = $true
             }
           }
           if ($failed) { exit 1 }
 
-      - name: upload compiled Rust libraries artifacts
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-rlibs-${{ matrix.target }}
-          path: native-build/${{ matrix.target }}/release/*.rlib
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-  package:
-    name: package native mods to .hnmod
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
+      - name: Set up Python for .hnmod packaging
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          
-      - name: package all native mods
-        run: python3 native/tools/native.py package all
 
-      - name: verify mods
+      - name: Package all native mods (.hnmod)
+        run: python native/tools/native.py package all
+
+      - name: Verify .rlib outputs and .hnmod packages
         shell: bash
         run: |
-          python3 - <<'PYCODE'
+          set -euo pipefail
+          python - <<'PYCODE'
           import json
+          import os
           from pathlib import Path
           from zipfile import ZipFile
 
+          target = os.environ["RUST_TARGET"]
+          target_dir = Path(os.environ["CARGO_TARGET_DIR"])
+          rlibs = sorted((target_dir / target / "release" / "deps").glob("*.rlib"))
+          if not rlibs:
+              raise SystemExit(f"No .rlib files found for {target} under {target_dir}")
+
           packages = sorted(Path("native/target").glob("*.hnmod"))
-          if not packages:
-              raise SystemExit("no .hnmod packages were generated")
+          if len(packages) != 8:
+              raise SystemExit(f"Expected 8 .hnmod packages, found {len(packages)}")
 
           for package in packages:
               with ZipFile(package) as archive:
@@ -250,15 +241,16 @@ jobs:
                       or (name.startswith(bundle) and name.endswith((".rs", ".toml")))
                       for name in names
                   ), (package, names)
-              print(f"verified {package}: {manifest['id']} {manifest['version']}")
+              print(f"Verified {package}: {manifest['id']} {manifest['version']}")
 
-          print(f"verified {len(packages)} .hnmod package(s)")
+          print(f"Found {len(rlibs)} .rlib file(s) for {target}")
+          print(f"Verified {len(packages)} .hnmod package(s)")
           PYCODE
           
-      - name: upload compiled libraries and .hnmod packages
+      - name: Upload compiled .rlibs and .hnmod packages
         uses: actions/upload-artifact@v4
         with:
-          name: native-build-${{ matrix.target }}
+          name: native-rlibs-${{ matrix.target }}
           path: |
             native-build/${{ matrix.target }}/release/deps/*.rlib
             native/target/*.hnmod
